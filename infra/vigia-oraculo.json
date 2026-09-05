@@ -1,0 +1,99 @@
+{
+  "_sobre": [
+    "Os alvos do Oraculo dentro do vigia da VPS cosmo. Copia VERSIONADA do",
+    "que roda em /opt/vigia/saude.json — mesma ideia do infra/nginx-oraculo.conf,",
+    "que ja existia aqui: o que sustenta o produto nao pode morar so em /opt.",
+    "",
+    "IMPORTANTE: a configuracao que VALE e /opt/vigia/saude.json, na VPS, e ela",
+    "contem os alvos de todos os projetos da maquina, nao so os do Oraculo.",
+    "Este arquivo e o pedaco do Oraculo, para poder ser reposto se a VPS se",
+    "perder. Nao substitua o arquivo de la por este: os outros projetos sumiriam.",
+    "",
+    "O comando do canal de aviso NAO esta aqui e nunca deve estar: ele carrega",
+    "credencial, e este repositorio e publico. Ele vive so no arquivo da VPS.",
+    "",
+    "Instalado em 05/09/2026, Fase 0A. Ate entao o Oraculo estava fora do vigia:",
+    "podia ficar fora do ar a noite inteira e a primeira pessoa a saber seria uma",
+    "consulente tentando usar."
+  ],
+
+  "_como_repor": [
+    "python3 - <<'PY'",
+    "import json, io",
+    "CAM = '/opt/vigia/saude.json'",
+    "d = json.load(io.open(CAM, encoding='utf-8'))",
+    "novos = json.load(io.open('/var/www/oraculo/infra/vigia-oraculo.json', encoding='utf-8'))['alvos']",
+    "nomes = {a['nome'] for a in d['alvos']}",
+    "d['alvos'] += [a for a in novos if a['nome'] not in nomes]",
+    "json.dump(d, io.open(CAM, 'w', encoding='utf-8'), ensure_ascii=False, indent=2)",
+    "PY",
+    "cd /opt/vigia && python3 checar_saude.py --config saude.json"
+  ],
+
+  "_por_que_estes_tres": [
+    "site    — a pagina publica. O 'espera_texto' e o que separa 'o servidor",
+    "          respondeu' de 'a pagina funciona': o titulo esta no HTML servido,",
+    "          entao uma tela de erro devolvida com 200 seria pega.",
+    "API     — o /health responde do proprio processo e NAO chama o Gemini:",
+    "          nao consome credito nenhum, e por isso serve de sinal de vida.",
+    "programa— a porta vista de dentro da maquina. Distingue 'o servico caiu'",
+    "          de 'o nginx caiu', que sao dois consertos diferentes.",
+    "",
+    "O que NAO se vigia daqui, de proposito: se a LEITURA funciona ponta a ponta.",
+    "Isso exigiria chamar o provedor a cada 5 minutos, gastando credito para",
+    "sempre. Quem cobre esse caminho e o testa-leitura.mjs, no deploy, que",
+    "percorre as tres tiragens e para no instante anterior ao Gemini."
+  ],
+
+  "alvos": [
+    {
+      "nome": "Oraculo - site",
+      "tipo": "http",
+      "url": "https://oraculo.portalthecosmo.com/",
+      "espera_status": 200,
+      "espera_texto": "Oráculo da Sincronicidade"
+    },
+    {
+      "nome": "Oraculo - API",
+      "tipo": "http",
+      "url": "https://oraculo.portalthecosmo.com/api/oraculo/health",
+      "espera_status": 200,
+      "espera_texto": "\"ok\":true"
+    },
+    {
+      "nome": "Oraculo - programa",
+      "tipo": "porta",
+      "host": "127.0.0.1",
+      "porta": 3985
+    }
+  ],
+
+  "_verificacao": {
+    "frequencia": "*/5 * * * * — a cada 5 minutos, pelo crontab do root da VPS",
+    "batida_maxima_min": 15,
+    "quem_confere_a_batida": [
+      "A bancada Windows, por C:\\Users\\Ana\\backups\\bin\\batida-vigia.ps1,",
+      "tarefa agendada 'Ana-Batida-Vigia'. E o certo: vigia que se vigia nao vigia,",
+      "e quem confere tem de estar em outra maquina.",
+      "",
+      "ACHADO REGISTRADO EM 05/09/2026, fora do escopo da Fase 0A e NAO corrigido:",
+      "'Ana-Batida-Vigia' e 'Ana-Vigia-Bancada' rodaram em 05/09 as 12:21 e",
+      "devolveram 3221225786 (0xC000013A, processo interrompido). Por isso a linha",
+      "'SUCESSO vigia' do STATUS.txt esta parada em 04/09 09:00.",
+      "O vigia da VPS bate; quem confere a batida dele e que falhou."
+    ]
+  },
+
+  "_prova": {
+    "data": "2026-09-05",
+    "como": [
+      "Alvo sintetico com porta fechada (127.0.0.1:9), inserido de proposito.",
+      "O Oraculo real nunca foi derrubado.",
+      "1a rodada: [RUIM] + 'aviso agrupado: enviado'      -> alerta na virada",
+      "2a rodada: 'falha continua, dentro do silencio combinado' -> nao repete",
+      "3a rodada, alvo apontado para porta aberta: 'aviso agrupado: enviado' -> volta",
+      "alvo de ensaio removido; 17 alvos, 0 ocorrencias de ENSAIO na configuracao",
+      "health do Oraculo respondeu 200 durante todo o ensaio"
+    ]
+  }
+}
