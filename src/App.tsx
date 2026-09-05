@@ -9,6 +9,7 @@ import { Sparkles, Send, Moon, Sun, Compass, Eye, Zap, Volume2, Loader2, Image a
 import ReactMarkdown from 'react-markdown';
 import MANIFESTO from './cartas.json';
 import TIRAGENS from './tiragens.json';
+import { embaralhar } from './embaralhar.js';
 // Carregado sob demanda: o VoiceSession arrasta o SDK do Gemini junto,
 // e quem só faz leitura não tem por que baixar 277KB que nunca vai usar.
 const VoiceSession = lazy(() => import('./VoiceSession'));
@@ -469,9 +470,12 @@ export default function App() {
     if (phase === 'major') deck = [...MAJOR_ARCANA];
     else if (phase === 'minor') deck = [...MINOR_ARCANA];
     else if (phase === 'gypsy') deck = [...GYPSY_TAROT];
-    
-    const shuffled = [...deck].sort(() => 0.5 - Math.random());
-    setAvailableCards(shuffled);
+
+    // Fisher-Yates com fonte criptografica, em src/embaralhar.js — a
+    // mesma funcao que scripts/prova-embaralhamento.mjs mede. O sort com
+    // comparador aleatorio que morava aqui dava, nos Arcanos Menores,
+    // 202,5% a mais de chance para a primeira carta sair em primeiro.
+    setAvailableCards(embaralhar(deck));
   };
 
   const startSelection = () => {

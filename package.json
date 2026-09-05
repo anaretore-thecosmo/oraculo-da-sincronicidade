@@ -9,7 +9,9 @@
     "preview": "vite preview",
     "clean": "rm -rf dist",
     "lint": "tsc --noEmit",
-    "prebuild": "node scripts/verifica-entrada.mjs && node scripts/verifica-cartas.mjs && node scripts/verifica-tiragens.mjs"
+    "prebuild": "node scripts/verifica-entrada.mjs && node scripts/verifica-cartas.mjs && node scripts/verifica-tiragens.mjs && node scripts/prova-uniformidade.mjs --rapido",
+    "prova:uniformidade": "node scripts/prova-uniformidade.mjs",
+    "prova:autorizacao": "node scripts/prova-autorizacao.mjs"
   },
   "dependencies": {
     "@google/genai": "^1.29.0",
