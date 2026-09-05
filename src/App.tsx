@@ -214,6 +214,11 @@ export default function App() {
   // sobrevive à retentativa: é ele que impede o servidor de cobrar duas
   // vezes se a leitura concluir lá e não chegar aqui.
   const [tentativaId, setTentativaId] = useState<string | null>(null);
+  // Autorizacao emitida PELO SERVIDOR quando a leitura foi entregue. E o
+  // que prova, para narracao e imagem, que existe uma leitura de verdade
+  // por tras do pedido. Vive so na memoria da aba: nao vai para o
+  // armazenamento do navegador nem para a URL.
+  const [capacidade, setCapacidade] = useState<string | null>(null);
   // Existe leitura pendente com estas mesmas cartas? É o que autoriza o
   // botão de tentar de novo sem refazer a tiragem.
   const [podeTentarDeNovo, setPodeTentarDeNovo] = useState(false);
@@ -652,6 +657,9 @@ Sincronicidade & Inteligência Artificial.
         setCreditos(c => c ? { ...c, restantes: dados.creditosRestantes } : c);
       }
 
+      // Guarda a autorizacao dos recursos derivados (narracao e imagem).
+      setCapacidade(typeof dados.capacidade === 'string' ? dados.capacidade : null);
+
       const assistantMessage: Message = {
         role: 'assistant',
         content: dados.leitura,
@@ -705,11 +713,17 @@ Sincronicidade & Inteligência Artificial.
     setIsNarrating(index);
 
     try {
-      // O prompt da narração mora no servidor, junto da chave.
+      // O prompt da narração mora no servidor, junto da chave. E o TEXTO
+      // da leitura também: o navegador não o manda mais de volta, só
+      // apresenta a autorização. Era o reenvio de até 20 mil caracteres
+      // que fazia desta rota um proxy de IA aberto.
       const resposta = await fetch('/api/oraculo/narracao', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ texto: content }),
+        headers: {
+          'Content-Type': 'application/json',
+          ...(capacidade ? { 'x-oraculo-capacidade': capacidade } : {}),
+        },
+        body: JSON.stringify({}),
       });
       const dados = await lerResposta(resposta);
       if (!resposta.ok) throw new Error(dados.erro || 'A narração não pôde ser gerada agora.');
@@ -753,11 +767,15 @@ Sincronicidade & Inteligência Artificial.
     setIsGeneratingImage(index);
 
     try {
-      // Prompt e chave moram no servidor. O front só pede a imagem.
+      // Prompt, chave e o texto da leitura moram no servidor. O front só
+      // apresenta a autorização e pede a imagem.
       const resposta = await fetch('/api/oraculo/imagem', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ texto: content }),
+        headers: {
+          'Content-Type': 'application/json',
+          ...(capacidade ? { 'x-oraculo-capacidade': capacidade } : {}),
+        },
+        body: JSON.stringify({}),
       });
       const dados = await lerResposta(resposta);
       if (!resposta.ok) throw new Error(dados.erro || 'A imagem não pôde ser gerada agora.');

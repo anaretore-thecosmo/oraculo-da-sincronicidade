@@ -24,6 +24,7 @@ const { z } = require('zod');
 const { GoogleGenAI } = require('@google/genai');
 
 const { SYSTEM_INSTRUCTION, VOZ_INSTRUCAO_EXTRA } = require('./prompt');
+const capacidades = require('./capacidades');
 
 // ---------------------------------------------------------------------
 // 1. Validação de ambiente — fail fast
@@ -85,10 +86,23 @@ const ai = new GoogleGenAI({ apiKey: env.GEMINI_API_KEY });
 // ---------------------------------------------------------------------
 const espera = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// ---------------------------------------------------------------------
+// 3b-bis. Contador de chamadas ao provedor
+//
+//     Existe para que "a recusa nao chegou ao Gemini" seja uma MEDICAO e
+//     nao uma promessa. Toda chamada ao provedor passa por comRetry, e
+//     so por ele. O numero e lido pelo ensaio de autorizacao.
+//
+//     Conta tentativas, nao operacoes: tres retentativas de uma leitura
+//     sao tres chamadas, porque tres foram pagas.
+// ---------------------------------------------------------------------
+let chamadasAoProvedor = 0;
+
 async function comRetry(fn, rotulo, tentativas = 3) {
   let ultimoErro;
   for (let i = 1; i <= tentativas; i++) {
     try {
+      chamadasAoProvedor += 1;
       return await fn();
     } catch (err) {
       ultimoErro = err;
@@ -189,6 +203,42 @@ function ehEnsaio(req) {
     !!process.env.DIAG_TOKEN &&
     req.get('x-diag-token') === process.env.DIAG_TOKEN
   );
+}
+
+// ---------------------------------------------------------------------
+// 3c-bis. Trava de autorizacao dos recursos derivados da leitura
+//
+//     Antes de 05/09/2026, /narracao e /imagem chamavam o provedor sem
+//     exigir nada: bastava saber o endereco. Agora exigem a capacidade
+//     emitida pelo servidor no momento em que a leitura foi entregue.
+//
+//     A validacao acontece ANTES de qualquer chamada ao provedor — o
+//     contador chamadasAoProvedor prova isso, e e por isso que ele existe.
+//
+//     O motivo da recusa NAO vai para a pessoa em detalhe (nao se ensina
+//     a forjar) nem para o log junto da capacidade (o segredo nunca e
+//     registrado). O log recebe so o escopo e o motivo.
+// ---------------------------------------------------------------------
+function exigirCapacidade(escopo) {
+  return (req, res, next) => {
+    const cap = capacidades.doPedido(req);
+    const v = capacidades.validar(cap, escopo);
+
+    if (!v.ok) {
+      log('aviso', 'capacidade_recusada', { escopo, motivo: v.motivo });
+      return res.status(403).json({
+        erro: 'Este recurso só existe a partir de uma leitura entregue por este oráculo.',
+        autorizacaoInvalida: true,
+      });
+    }
+
+    // O texto vem do servidor, nunca do navegador. Era exatamente isso
+    // que fazia da rota um proxy de texto livre.
+    req.capacidade = cap;
+    req.textoDaLeitura = v.texto;
+    req.jaPronto = v.jaPronto;
+    return next();
+  };
 }
 
 function exigirCredito(req, res, next) {
@@ -310,6 +360,23 @@ app.get('/api/oraculo/creditos', (req, res) => {
 //    realmente atende. Não invente nome de modelo: pergunte para a API.
 //    Proteja com token para não expor publicamente.
 // ---------------------------------------------------------------------
+// ---------------------------------------------------------------------
+// 7b. Diagnostico de autorizacao — protegido por token
+//
+//     Existe para que "a recusa nao chegou ao provedor" seja uma medicao.
+//     Devolve o contador de chamadas e quantas capacidades estao vivas.
+//     NUNCA devolve capacidade, texto de leitura, IP ou pergunta.
+// ---------------------------------------------------------------------
+app.get('/api/oraculo/diagnostico', (req, res) => {
+  if (!process.env.DIAG_TOKEN || req.get('x-diag-token') !== process.env.DIAG_TOKEN) {
+    return res.status(404).end();
+  }
+  return res.json({
+    chamadasAoProvedor,
+    capacidades: capacidades.estado(),
+  });
+});
+
 app.get('/api/oraculo/modelos', async (req, res) => {
   if (req.get('x-diag-token') !== process.env.DIAG_TOKEN) {
     return res.status(404).end();
@@ -375,6 +442,9 @@ app.post('/api/oraculo/leitura', limiteLeitura, exigirCredito, async (req, res) 
       creditosRestantes: restantes(req),
       reaproveitada: true,
       creditoConsumido: false,
+      // Capacidade nova para a mesma leitura: quem reaproveita tambem
+      // precisa poder pedir narracao e imagem. Nao vai para o log.
+      capacidade: capacidades.emitir(jaFeita),
     });
   }
 
@@ -407,7 +477,13 @@ app.post('/api/oraculo/leitura', limiteLeitura, exigirCredito, async (req, res) 
     consumirCredito(req);
     lembrarTentativa(d.tentativaId, texto);
     log('info', 'leitura_entregue', { modo: d.modo, ms: Date.now() - inicio, restantes: restantes(req) });
-    return res.json({ leitura: texto, creditosRestantes: restantes(req) });
+    // A capacidade nasce aqui e so aqui: e a prova de que ESTA leitura
+    // saiu deste servidor. Vai na resposta, nunca no log.
+    return res.json({
+      leitura: texto,
+      creditosRestantes: restantes(req),
+      capacidade: capacidades.emitir(texto),
+    });
 
   } catch (err) {
     // Aqui está a diferença central: o erro tem nome, tem log e chega na tela.
@@ -443,11 +519,19 @@ app.post('/api/oraculo/leitura', limiteLeitura, exigirCredito, async (req, res) 
 // 9. Narração da leitura (TTS)
 //    Devolve áudio PCM 16-bit em base64, que é o que o front já sabe tocar.
 // ---------------------------------------------------------------------
-const narracaoSchema = z.object({ texto: z.string().min(10).max(20000) });
+// O corpo nao carrega mais o texto da leitura. Ele vem da capacidade,
+// do lado de ca. Ate 05/09/2026 esta rota aceitava 20.000 caracteres
+// livres do navegador e os reenviava ao provedor: era um proxy de IA
+// com outro nome.
+app.post('/api/oraculo/narracao', limiteLeitura, exigirCapacidade('narracao'), async (req, res) => {
+  const entrada = { data: { texto: req.textoDaLeitura } };
 
-app.post('/api/oraculo/narracao', limiteLeitura, async (req, res) => {
-  const entrada = narracaoSchema.safeParse(req.body);
-  if (!entrada.success) return res.status(400).json({ erro: 'Texto para narrar não chegou.' });
+  // Ensaio: prova que a autorizacao foi aceita e para no instante
+  // anterior ao provedor. Nao gasta credito e nao gera audio.
+  if (ehEnsaio(req)) {
+    log('info', 'ensaio_narracao', { caracteres: entrada.data.texto.length });
+    return res.json({ ensaio: true, escopo: 'narracao', caracteres: entrada.data.texto.length });
+  }
 
   // Dois passos, e a ordem importa.
   //
@@ -511,6 +595,7 @@ ${entrada.data.texto}`;
       });
       return res.status(502).json({ erro: 'A narração não pôde ser gerada agora.' });
     }
+    capacidades.consumir(req.capacidade, 'narracao');
     log('info', 'narracao_entregue', { bytes: audio.length });
     return res.json({ audio });
   } catch (err) {
@@ -522,11 +607,23 @@ ${entrada.data.texto}`;
 // ---------------------------------------------------------------------
 // 10. Imagem simbólica da leitura
 // ---------------------------------------------------------------------
-const imagemSchema = z.object({ texto: z.string().min(10).max(20000) });
+// A rota mais cara do sistema, e a que estava mais desprotegida: duas
+// chamadas ao provedor, uma delas de geracao de imagem, sem exigir nada.
+app.post('/api/oraculo/imagem', limiteLeitura, exigirCapacidade('imagem'), async (req, res) => {
+  const entrada = { data: { texto: req.textoDaLeitura } };
 
-app.post('/api/oraculo/imagem', limiteLeitura, async (req, res) => {
-  const entrada = imagemSchema.safeParse(req.body);
-  if (!entrada.success) return res.status(400).json({ erro: 'Texto da leitura não chegou.' });
+  if (ehEnsaio(req)) {
+    log('info', 'ensaio_imagem', { caracteres: entrada.data.texto.length });
+    return res.json({ ensaio: true, escopo: 'imagem', caracteres: entrada.data.texto.length });
+  }
+
+  // Idempotencia: se esta capacidade ja produziu uma imagem, devolve a
+  // mesma. Retentativa nao vira chamada nova ao provedor em silencio —
+  // e nem consome outro uso.
+  if (req.jaPronto) {
+    log('info', 'imagem_reaproveitada');
+    return res.json({ imagem: req.jaPronto, reaproveitada: true });
+  }
 
   try {
     const temas = await comRetry(() => ai.models.generateContent({
@@ -576,6 +673,8 @@ Avoid:
       log('erro', 'imagem_sem_retorno');
       return res.status(502).json({ erro: 'A imagem não pôde ser gerada agora.' });
     }
+    capacidades.consumir(req.capacidade, 'imagem');
+    capacidades.guardarResultado(req.capacidade, 'imagem', img);
     log('info', 'imagem_entregue', { bytes: img.length });
     return res.json({ imagem: img });
   } catch (err) {
@@ -587,11 +686,58 @@ Avoid:
 // ---------------------------------------------------------------------
 // 11. Conselho rápido da landing
 // ---------------------------------------------------------------------
-const conselhoSchema = z.object({ carta: z.string().min(2).max(120) });
+// ---------------------------------------------------------------------
+// CONSELHO — o caso que NAO pode ser fechado nesta fase, e por que
+//
+// Esta rota e disparada na LANDING, antes de existir qualquer leitura.
+// Nao ha leitura a que vincular uma capacidade, e exigir uma quebraria
+// o caminho legitimo da interface — que a Fase 0A manda preservar.
+//
+// Fechar de verdade exige uma decisao comercial que Ana ainda nao tomou:
+// o conselho rapido e cortesia de vitrine (e continua chamando o provedor
+// sem credito) ou passa a exigir algo de quem chega? Isso e preco e
+// oferta, nao tecnica. Registrado como conflito, NAO decidido aqui.
+//
+// O que da para fazer sem decidir nada, e foi feito:
+// a carta passou a ser validada contra as 114 do baralho. Antes, o campo
+// aceitava QUALQUER texto de 2 a 120 caracteres e o mandava para o
+// provedor — isto e, a rota gerava texto sobre o que se pedisse. Agora o
+// conjunto de entradas possiveis e fechado e conhecido.
+//
+// O que continua aberto, dito com todas as letras: a rota ainda chama o
+// provedor sem exigir credito, limitada ao teto por minuto por endereco.
+// ---------------------------------------------------------------------
+const MANIFESTO_CARTAS = require('../src/cartas.json');
+
+// 114 cartas, 110 NOMES distintos: "A Torre", "A Estrela", "A Lua" e
+// "O Sol" existem nos Arcanos Maiores e tambem no Baralho Cigano. E o
+// mesmo motivo pelo qual a arte e resolvida por baralho+nome, e nunca
+// so por nome, em src/App.tsx.
+//
+// Aqui o conjunto de NOMES basta: o conselho rapido recebe um nome de
+// carta, nao um baralho, e a pergunta que esta trava responde e apenas
+// "isto e uma carta deste produto?".
+const CARTAS_VALIDAS = new Set(MANIFESTO_CARTAS.cartas.map((c) => c.nome));
+
+const conselhoSchema = z.object({
+  carta: z
+    .string()
+    .min(2)
+    .max(120)
+    .refine((v) => CARTAS_VALIDAS.has(v), { message: 'carta desconhecida' }),
+});
 
 app.post('/api/oraculo/conselho', limiteLeitura, async (req, res) => {
   const entrada = conselhoSchema.safeParse(req.body);
-  if (!entrada.success) return res.status(400).json({ erro: 'Carta não informada.' });
+  if (!entrada.success) {
+    log('aviso', 'conselho_carta_invalida');
+    return res.status(400).json({ erro: 'Carta não informada.' });
+  }
+
+  if (ehEnsaio(req)) {
+    log('info', 'ensaio_conselho');
+    return res.json({ ensaio: true, escopo: 'conselho', cartasValidas: CARTAS_VALIDAS.size });
+  }
 
   try {
     const r = await comRetry(() => ai.models.generateContent({
