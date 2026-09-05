@@ -140,15 +140,52 @@ const fs = require('fs');
 const path = require('path');
 
 const ARQUIVO_CREDITOS = path.join(__dirname, 'data', 'creditos.json');
+
+// ---------------------------------------------------------------------
+// Menor privilegio para o arquivo de creditos.
+//
+// A chave deste arquivo e um ENDERECO IP, que e dado pessoal. Ate
+// 05/09/2026 ele nascia 644 — legivel por qualquer usuario da maquina —
+// porque o processo roda com umask 0022 e ninguem tinha dito o contrario.
+//
+// Nao basta corrigir com chmod uma vez: a gravacao cria um arquivo
+// TEMPORARIO novo a cada vez e o renomeia por cima. O rename leva o modo
+// do temporario junto. Se o temporario nascer 644, a protecao se desfaz
+// sozinha na primeira gravacao — e ninguem repara.
+//
+// Por isso o modo e declarado nos tres lugares: na criacao da pasta, na
+// criacao do temporario, e num ajuste explicito antes do rename (que
+// cobre o caso do temporario ja existir de uma execucao interrompida).
+// ---------------------------------------------------------------------
+const MODO_ARQUIVO = 0o600;  // so o dono le e escreve
+const MODO_PASTA = 0o700;    // so o dono entra
+
 let creditos = {};
 
 try {
-  fs.mkdirSync(path.dirname(ARQUIVO_CREDITOS), { recursive: true });
+  fs.mkdirSync(path.dirname(ARQUIVO_CREDITOS), { recursive: true, mode: MODO_PASTA });
+  // recursive nao aplica o modo a uma pasta que ja existia: garante aqui.
+  fs.chmodSync(path.dirname(ARQUIVO_CREDITOS), MODO_PASTA);
+
   if (fs.existsSync(ARQUIVO_CREDITOS)) {
     creditos = JSON.parse(fs.readFileSync(ARQUIVO_CREDITOS, 'utf8'));
+    fs.chmodSync(ARQUIVO_CREDITOS, MODO_ARQUIVO);
   }
 } catch (err) {
   log('erro', 'creditos_nao_carregaram', { msg: err.message });
+}
+
+// Escrita atomica que PRESERVA o modo: escreve no temporario ja
+// protegido, confirma o modo, e so entao troca por cima. Usada tanto no
+// caminho normal quanto no encerramento com graca.
+function gravarCreditosAgora() {
+  const temp = `${ARQUIVO_CREDITOS}.tmp`;
+  fs.writeFileSync(temp, JSON.stringify(creditos), { mode: MODO_ARQUIVO });
+  // writeFileSync so aplica o modo quando CRIA. Se o temporario sobrou de
+  // uma execucao interrompida, ele conserva o modo antigo — este chmod e
+  // o que fecha essa fresta.
+  fs.chmodSync(temp, MODO_ARQUIVO);
+  fs.renameSync(temp, ARQUIVO_CREDITOS); // troca atomica, leva o modo junto
 }
 
 let gravacaoPendente = null;
@@ -158,9 +195,7 @@ function gravarCreditos() {
   gravacaoPendente = setTimeout(() => {
     gravacaoPendente = null;
     try {
-      const temp = `${ARQUIVO_CREDITOS}.tmp`;
-      fs.writeFileSync(temp, JSON.stringify(creditos));
-      fs.renameSync(temp, ARQUIVO_CREDITOS); // troca atômica, nunca fica pela metade
+      gravarCreditosAgora();
     } catch (err) {
       log('erro', 'creditos_nao_gravaram', { msg: err.message });
     }
@@ -838,9 +873,7 @@ function encerraComGraca(sinal) {
       clearTimeout(gravacaoPendente);
       gravacaoPendente = null;
     }
-    const temp = `${ARQUIVO_CREDITOS}.tmp`;
-    fs.writeFileSync(temp, JSON.stringify(creditos));
-    fs.renameSync(temp, ARQUIVO_CREDITOS);
+    gravarCreditosAgora();
     log('info', 'creditos_gravados_no_encerramento', { ips: Object.keys(creditos).length });
   } catch (err) {
     log('erro', 'creditos_perdidos_no_encerramento', { msg: err.message });
