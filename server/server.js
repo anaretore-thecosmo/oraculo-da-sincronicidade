@@ -21,6 +21,7 @@ const express = require('express');
 const cors = require('cors');
 const rateLimit = require('express-rate-limit');
 const { z } = require('zod');
+const crypto = require('crypto');
 const { GoogleGenAI } = require('@google/genai');
 
 const { SYSTEM_INSTRUCTION, VOZ_INSTRUCAO_EXTRA } = require('./prompt');
@@ -208,11 +209,39 @@ function usadas(req) {
   return creditos[identifica(req)]?.usadas || 0;
 }
 
+// Créditos reservados por pedidos em andamento. Antes, a conferência
+// acontecia na entrada e o desconto só depois da IA responder: pedidos
+// simultâneos do mesmo IP passavam todos pela conferência e furavam o
+// limite. Agora a entrada reserva (síncrono, então não há corrida no
+// Node) e a reserva vira uso no desconto, ou se desfaz quando a resposta
+// fecha sem desconto (falha, reaproveitamento, conexão caída).
+const emAndamento = new Map();
+
+function reservados(req) {
+  return emAndamento.get(identifica(req)) || 0;
+}
+
 function restantes(req) {
-  return Math.max(0, env.LEITURAS_GRATIS - usadas(req));
+  return Math.max(0, env.LEITURAS_GRATIS - usadas(req) - reservados(req));
+}
+
+function reservarCredito(req, res) {
+  const id = identifica(req);
+  emAndamento.set(id, (emAndamento.get(id) || 0) + 1);
+  req.reservaCredito = true;
+  res.on('close', () => liberarReserva(req));
+}
+
+function liberarReserva(req) {
+  if (!req.reservaCredito) return;
+  req.reservaCredito = false;
+  const id = identifica(req);
+  const n = (emAndamento.get(id) || 0) - 1;
+  if (n > 0) emAndamento.set(id, n); else emAndamento.delete(id);
 }
 
 function consumirCredito(req) {
+  liberarReserva(req);
   const id = identifica(req);
   const atual = creditos[id] || { usadas: 0, primeira: new Date().toISOString() };
   atual.usadas += 1;
@@ -232,12 +261,20 @@ function consumirCredito(req) {
 // Só é honrado com o x-diag-token correto. Sem token, o campo é ignorado e
 // a consulta segue como leitura normal. Não consome crédito, não exige
 // crédito e nunca chega ao provedor.
+// Conferente único da senha interna. Fecha quando ela falta no servidor
+// ou no pedido (antes, /modelos comparava undefined com undefined e
+// abriria se o DIAG_TOKEN sumisse do .env). Compara em tempo constante.
+function tokenDiagConfere(req) {
+  const esperado = process.env.DIAG_TOKEN;
+  const dado = req.get('x-diag-token');
+  if (!esperado || !dado) return false;
+  const a = Buffer.from(String(dado));
+  const b = Buffer.from(String(esperado));
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
 function ehEnsaio(req) {
-  return (
-    req.body?.ensaio === true &&
-    !!process.env.DIAG_TOKEN &&
-    req.get('x-diag-token') === process.env.DIAG_TOKEN
-  );
+  return req.body?.ensaio === true && tokenDiagConfere(req);
 }
 
 // ---------------------------------------------------------------------
@@ -278,7 +315,10 @@ function exigirCapacidade(escopo) {
 
 function exigirCredito(req, res, next) {
   if (ehEnsaio(req)) return next();
-  if (restantes(req) > 0) return next();
+  if (restantes(req) > 0) {
+    reservarCredito(req, res);
+    return next();
+  }
 
   log('info', 'creditos_esgotados', { usadas: usadas(req) });
   return res.status(402).json({
@@ -403,7 +443,7 @@ app.get('/api/oraculo/creditos', (req, res) => {
 //     NUNCA devolve capacidade, texto de leitura, IP ou pergunta.
 // ---------------------------------------------------------------------
 app.get('/api/oraculo/diagnostico', (req, res) => {
-  if (!process.env.DIAG_TOKEN || req.get('x-diag-token') !== process.env.DIAG_TOKEN) {
+  if (!tokenDiagConfere(req)) {
     return res.status(404).end();
   }
   return res.json({
@@ -413,7 +453,7 @@ app.get('/api/oraculo/diagnostico', (req, res) => {
 });
 
 app.get('/api/oraculo/modelos', async (req, res) => {
-  if (req.get('x-diag-token') !== process.env.DIAG_TOKEN) {
+  if (!tokenDiagConfere(req)) {
     return res.status(404).end();
   }
   try {
@@ -471,6 +511,7 @@ app.post('/api/oraculo/leitura', limiteLeitura, exigirCredito, async (req, res) 
   // sem chamar o provedor e sem tocar no crédito.
   const jaFeita = tentativaJaConcluida(d.tentativaId);
   if (jaFeita) {
+    liberarReserva(req);
     log('info', 'tentativa_reaproveitada', { modo: d.modo, restantes: restantes(req) });
     return res.json({
       leitura: jaFeita,
