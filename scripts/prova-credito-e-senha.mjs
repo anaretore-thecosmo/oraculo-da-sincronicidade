@@ -99,10 +99,14 @@ const caso = (nome, ok, detalhe = '') => {
 };
 
 let seq = 0;
-const leitura = (tentativaId = `prova-${Date.now()}-${++seq}`) =>
+// "ip" simula outra pessoa: o servidor confia no X-Forwarded-For de UM
+// proxy (o Nginx), como em produção.
+const cabecalho = (ip) => (ip ? { 'x-forwarded-for': ip } : {});
+const leitura = (tentativaId = `prova-${Date.now()}-${++seq}`, { ip, signal } = {}) =>
   fetch(`${base}/api/oraculo/leitura`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    signal,
+    headers: { 'content-type': 'application/json', ...cabecalho(ip) },
     body: JSON.stringify({
       pergunta: 'Pergunta falsa de teste.',
       modo: '3-cards',
@@ -112,7 +116,7 @@ const leitura = (tentativaId = `prova-${Date.now()}-${++seq}`) =>
       baralhoCigano: ['c1', 'c2', 'c3'],
     }),
   }).then(async (r) => ({ status: r.status, json: await r.json().catch(() => null) }));
-const saldo = async () => (await (await fetch(`${base}/api/oraculo/creditos`)).json()).restantes;
+const saldo = async (ip) => (await (await fetch(`${base}/api/oraculo/creditos`, { headers: cabecalho(ip) })).json()).restantes;
 const get = (rota, senha) =>
   fetch(`${base}${rota}`, { headers: senha === undefined ? {} : { 'x-diag-token': senha } }).then((r) => r.status);
 
@@ -143,6 +147,28 @@ try {
   caso('o provedor foi chamado só 1 vez na rajada', provedor.chamadas - antes === 1,
     `${provedor.chamadas - antes} chamadas`);
   caso('saldo final 0, sem reserva presa', (await saldo()) === 0, `saldo ${await saldo()}`);
+
+  // Pedir e cortar a conexão na hora, 6 vezes, com ${GRATIS} créditos.
+  // Pessoa nova (outro endereço), para começar com o saldo cheio.
+  const ipCorta = '198.51.100.7'; // faixa reservada para documentação, não existe
+  const antesCorta = provedor.chamadas;
+  // Um de cada vez: pede, corta aos 40 ms, espera o servidor perceber o
+  // corte e pede de novo, tudo enquanto a IA (300 ms) ainda responde aos
+  // anteriores. Na primeira versão desta prova os 6 saíam juntos, antes de
+  // qualquer corte, e ela passava até no código com o furo: não separava.
+  for (let i = 0; i < 6; i++) {
+    const ctl = new AbortController();
+    const p = leitura(undefined, { ip: ipCorta, signal: ctl.signal }).catch(() => ({ status: 'cortado' }));
+    await espera(40);
+    ctl.abort();
+    await p;
+    await espera(15);
+  }
+  await espera(800); // as chamadas que passaram terminam do lado do servidor
+  caso(`pedir e cortar 6 vezes com ${GRATIS} créditos: o provedor só é chamado ${GRATIS} vezes`,
+    provedor.chamadas - antesCorta === GRATIS, `${provedor.chamadas - antesCorta} chamadas`);
+  caso('quem cortou fica com saldo 0, e não negativo nem sobrando', (await saldo(ipCorta)) === 0,
+    `saldo ${await saldo(ipCorta)}`);
 
   console.log('\nB. Senha interna');
   const diagDeTeste = process.env.DIAG_TOKEN;

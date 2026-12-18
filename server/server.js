@@ -213,8 +213,14 @@ function usadas(req) {
 // acontecia na entrada e o desconto só depois da IA responder: pedidos
 // simultâneos do mesmo IP passavam todos pela conferência e furavam o
 // limite. Agora a entrada reserva (síncrono, então não há corrida no
-// Node) e a reserva vira uso no desconto, ou se desfaz quando a resposta
-// fecha sem desconto (falha, reaproveitamento, conexão caída).
+// Node) e a reserva vira uso no desconto, ou se desfaz quando o PRÓPRIO
+// servidor termina a resposta sem desconto (falha, reaproveitamento).
+//
+// Não se desfaz quando quem pediu corta a conexão: a chamada à IA segue
+// em andamento e ainda vai descontar. Soltar ali reabria o furo por outro
+// caminho (pedir e cortar, várias vezes). Teto de 5 minutos para a
+// reserva não ficar presa se um caminho esquecer de responder.
+const RESERVA_TETO_MS = 5 * 60 * 1000;
 const emAndamento = new Map();
 
 function reservados(req) {
@@ -229,7 +235,12 @@ function reservarCredito(req, res) {
   const id = identifica(req);
   emAndamento.set(id, (emAndamento.get(id) || 0) + 1);
   req.reservaCredito = true;
-  res.on('close', () => liberarReserva(req));
+  const endOriginal = res.end;
+  res.end = function (...args) {
+    liberarReserva(req);
+    return endOriginal.apply(this, args);
+  };
+  setTimeout(() => liberarReserva(req), RESERVA_TETO_MS).unref();
 }
 
 function liberarReserva(req) {
